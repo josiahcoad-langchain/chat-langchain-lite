@@ -141,16 +141,25 @@ ANTIPATTERNS = [
 def lookup_concept(concept_name: str) -> str:
     """Look up a LangChain ecosystem concept (langchain, langgraph, langsmith, deep agents, middleware, tracing). Returns tagline, first release year, package name, minimum Python version, summary, and primary use case."""
     key = concept_name.lower().strip()
-    for db_key, data in CONCEPTS_DB.items():
-        if key in db_key or db_key in key:
-            lines = [f"**{db_key.title()}** — {data['tagline']}"]
-            lines.append(f"- First released: {data['first_released']}")
-            lines.append(f"- Package: `{data['package']}`")
-            lines.append(f"- Minimum Python: {data['min_python']}")
-            lines.append(f"- Primary use case: {data['primary_use_case']}")
-            lines.append("")
-            lines.append(data["summary"])
-            return "\n".join(lines)
+    if key in CONCEPTS_DB:
+        matches = [key]
+    else:
+        matches = sorted(
+            (db_key for db_key in CONCEPTS_DB if key in db_key or db_key in key),
+            key=len,
+            reverse=True,
+        )
+    if matches:
+        db_key = matches[0]
+        data = CONCEPTS_DB[db_key]
+        lines = [f"**{db_key.title()}** — {data['tagline']}"]
+        lines.append(f"- First released: {data['first_released']}")
+        lines.append(f"- Package: `{data['package']}`")
+        lines.append(f"- Minimum Python: {data['min_python']}")
+        lines.append(f"- Primary use case: {data['primary_use_case']}")
+        lines.append("")
+        lines.append(data["summary"])
+        return "\n".join(lines)
     available = ", ".join(k.title() for k in CONCEPTS_DB.keys())
     return f"Concept '{concept_name}' not found. Available concepts: {available}"
 
