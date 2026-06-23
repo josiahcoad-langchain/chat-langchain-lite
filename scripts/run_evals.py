@@ -69,7 +69,45 @@ def run_evaluation(experiment_prefix: str) -> dict:
     n = len(per_example)
     print(f"\nResults:")
     print(f"  assertions_pass_rate  {overall:.2f}  (avg across {n} examples)")
-    return {"assertions_pass_rate": overall, "__overall__": overall}
+    return {
+        "assertions_pass_rate": overall,
+        "__overall__": overall,
+        "__experiment_name__": getattr(results, "experiment_name", ""),
+    }
+
+
+def emit_ci_output(dataset_name: str, experiment_name: str, overall: float, passed: bool) -> None:
+    """Print CI-parseable lines so the GitHub workflow can post a PR comment.
+
+    The workflow greps stdout for EXPERIMENT_NAME=, EXPERIMENT_URL=, etc. and
+    surfaces them (plus the score and verdict) in a comment with a link to the
+    experiment in LangSmith.
+    """
+    from langsmith import Client
+
+    workspace_id = os.getenv("LANGSMITH_WORKSPACE_ID", "").strip()
+    org = f"/o/{workspace_id}" if workspace_id else ""
+    base = "https://smith.langchain.com"
+    url = None
+    try:
+        client = Client()
+        ds = client.read_dataset(dataset_name=dataset_name)
+        # Deep-link to this specific experiment when we can resolve its
+        # tracer-session id; otherwise fall back to the dataset compare page.
+        try:
+            session_id = str(client.read_project(project_name=experiment_name).id)
+            url = f"{base}{org}/datasets/{ds.id}/compare?selectedSessions={session_id}"
+        except Exception:
+            url = f"{base}{org}/datasets/{ds.id}/compare"
+    except Exception as exc:  # noqa: BLE001
+        print(f"# Could not resolve experiment URL: {exc}")
+
+    print(f"EXPERIMENT_NAME={experiment_name}")
+    if url:
+        print(f"EXPERIMENT_URL={url}")
+    print(f"DATASET_NAME={dataset_name}")
+    print(f"OVERALL_SCORE={overall:.2f}")
+    print(f"THRESHOLD_PASS={'true' if passed else 'false'}")
 
 
 def check_threshold(scores: dict, threshold: float) -> bool:
@@ -196,8 +234,15 @@ def main():
 
     print(f"\nView results: https://smith.langchain.com — project '{PROJECT_NAME}'")
 
+    # Compute pass/fail, then emit CI-parseable output BEFORE any exit so the
+    # workflow can comment on the PR even when the threshold check fails.
+    passed = True
     if args.threshold is not None:
-        passed = check_threshold(scores, args.threshold)
+        passed = scores.get("__overall__", 0.0) >= args.threshold
+    emit_ci_output(DATASET_NAME, scores.get("__experiment_name__", ""), scores.get("__overall__", 0.0), passed)
+
+    if args.threshold is not None:
+        check_threshold(scores, args.threshold)
         if not passed:
             print("\nEvals failed — scores below threshold. Blocking merge.")
             sys.exit(1)

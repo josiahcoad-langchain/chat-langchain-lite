@@ -3,16 +3,19 @@ name: Offline Evals
 on:
   pull_request:
     branches: [main]
-    types: [opened, synchronize, labeled]
+    # Runs automatically on every PR to main (no label needed). Drafts are
+    # skipped via the job-level `if` below so WIP doesn't burn tokens.
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+  pull-requests: write   # needed to comment the result back on the PR
 
 jobs:
   evals:
-    # CI is MANUAL-LABEL gated. Engine opens both quick code-fix PRs (no
-    # eval gating wanted) and regression-prevention PRs (eval gating
-    # wanted). The presenter clicks the `run-evals` label on the latter to
-    # fire CI. Manual-labeled events trigger this workflow (unlike
-    # GITHUB_TOKEN-driven labels, which don't propagate).
-    if: contains(github.event.pull_request.labels.*.name, 'run-evals')
+    # Runs on every non-draft PR. (Previously gated behind a manual
+    # `run-evals` label — removed so evals fire automatically.)
+    if: github.event.pull_request.draft == false
     runs-on: ubuntu-latest
     env:
       ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
@@ -44,5 +47,55 @@ jobs:
         run: uv sync
 
       - name: Run evals on PR branch
+        id: experiment
         run: |
-          uv run python -m scripts.run_evals --skip-dataset --threshold 0.7 --experiment-prefix "engine-${LANGSMITH_PROJECT}"
+          set +e
+          uv run python -m scripts.run_evals --skip-dataset --threshold 0.7 --experiment-prefix "engine-${LANGSMITH_PROJECT}" | tee experiment.log
+          STATUS=${PIPESTATUS[0]}
+          set -e
+          # Surface the CI-parseable lines run_evals prints as step outputs.
+          {
+            echo "experiment_name=$(grep '^EXPERIMENT_NAME=' experiment.log | tail -1 | cut -d= -f2-)"
+            echo "experiment_url=$(grep '^EXPERIMENT_URL=' experiment.log | tail -1 | cut -d= -f2-)"
+            echo "dataset_name=$(grep '^DATASET_NAME=' experiment.log | tail -1 | cut -d= -f2-)"
+            echo "overall_score=$(grep '^OVERALL_SCORE=' experiment.log | tail -1 | cut -d= -f2-)"
+            echo "threshold_pass=$(grep '^THRESHOLD_PASS=' experiment.log | tail -1 | cut -d= -f2-)"
+            echo "status=$STATUS"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Comment result on PR
+        if: always() && github.event.pull_request.number
+        uses: actions/github-script@v7
+        env:
+          SCORE: ${{ steps.experiment.outputs.overall_score }}
+          PASS: ${{ steps.experiment.outputs.threshold_pass }}
+          EXPERIMENT_NAME: ${{ steps.experiment.outputs.experiment_name }}
+          EXPERIMENT_URL: ${{ steps.experiment.outputs.experiment_url }}
+          DATASET_NAME: ${{ steps.experiment.outputs.dataset_name }}
+        with:
+          script: |
+            const { SCORE, PASS, EXPERIMENT_NAME, EXPERIMENT_URL, DATASET_NAME } = process.env;
+            const runUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
+            const verdict = PASS === "true" ? "✅ PASS" : "❌ FAIL";
+            const body = [
+              `### LangSmith offline eval — ${verdict}`,
+              ``,
+              `**Overall assertion pass rate:** \`${SCORE || "n/a"}\` (threshold \`0.70\`)`,
+              EXPERIMENT_NAME ? `**Experiment:** \`${EXPERIMENT_NAME}\`` : null,
+              DATASET_NAME ? `**Dataset:** \`${DATASET_NAME}\`` : null,
+              EXPERIMENT_URL
+                ? `**Open in LangSmith:** ${EXPERIMENT_URL}`
+                : `_Could not resolve the experiment URL — see the [workflow run](${runUrl}) logs._`,
+              ``,
+              `Compare against the seeded \`baseline-*\` experiments in the dataset to see the score change for this fix.`,
+            ].filter(Boolean).join("\n");
+            await github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body,
+            });
+
+      - name: Enforce threshold (gate merge)
+        if: always()
+        run: exit ${{ steps.experiment.outputs.status }}
